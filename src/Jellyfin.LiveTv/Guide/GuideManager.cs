@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Net.Http;
 using System.Threading;
@@ -8,6 +9,7 @@ using Jellyfin.Data.Enums;
 using Jellyfin.Extensions;
 using Jellyfin.LiveTv.Configuration;
 using Jellyfin.LiveTv.Listings;
+using Jellyfin.LiveTv.TunerHosts;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Net;
 using MediaBrowser.Controller.Dto;
@@ -155,8 +157,8 @@ public class GuideManager : IGuideManager
 
         if (cleanDatabase)
         {
-            CleanDatabase(newChannelIdList.ToArray(), [BaseItemKind.LiveTvChannel], progress, cancellationToken);
-            CleanDatabase(newProgramIdList.ToArray(), [BaseItemKind.LiveTvProgram], progress, cancellationToken);
+            CleanDatabase(newChannelIdList.ToHashSet(), [BaseItemKind.LiveTvChannel], progress, cancellationToken);
+            CleanDatabase(newProgramIdList.ToHashSet(), [BaseItemKind.LiveTvProgram], progress, cancellationToken);
         }
 
         var coreService = _liveTvManager.Services.OfType<DefaultLiveTvService>().FirstOrDefault();
@@ -238,8 +240,9 @@ public class GuideManager : IGuideManager
 
             try
             {
-                var start = DateTime.UtcNow.AddHours(-1);
-                var end = start.AddDays(guideDays);
+                var now = DateTime.UtcNow;
+                var start = LiveTvArchive.GetGuideStart(LiveTvArchive.GetCatchupDays(currentChannel), now);
+                var end = now.AddHours(-1).AddDays(guideDays);
 
                 var isMovie = false;
                 var isSports = false;
@@ -343,7 +346,7 @@ public class GuideManager : IGuideManager
         return (channels, programIds, hasErrors);
     }
 
-    private void CleanDatabase(Guid[] currentIdList, BaseItemKind[] validTypes, IProgress<double> progress, CancellationToken cancellationToken)
+    private void CleanDatabase(HashSet<Guid> currentIdList, BaseItemKind[] validTypes, IProgress<double> progress, CancellationToken cancellationToken)
     {
         var list = _itemRepo.GetItemIdsList(new InternalItemsQuery
         {
@@ -445,6 +448,8 @@ public class GuideManager : IGuideManager
 
         item.ExternalId = channelInfo.Id;
 
+        forceUpdate |= UpdateCatchupDays(item, channelInfo.Id);
+
         if (!string.Equals(channelInfo.Number, item.Number, StringComparison.Ordinal))
         {
             forceUpdate = true;
@@ -488,6 +493,31 @@ public class GuideManager : IGuideManager
         }
 
         return item;
+    }
+
+    private bool UpdateCatchupDays(LiveTvChannel item, string externalId)
+    {
+        var days = _tunerHostManager.TunerHosts
+            .OfType<M3UTunerHost>()
+            .Select(i => i.GetCatchupDays(externalId))
+            .FirstOrDefault(i => i.HasValue);
+
+        // Unknown: the playlist could not be read this time, so keep what is stored
+        if (!days.HasValue || days.Value == LiveTvArchive.GetCatchupDays(item))
+        {
+            return false;
+        }
+
+        if (days.Value > 0)
+        {
+            item.SetProviderId(LiveTvArchive.CatchupDaysKey, days.Value.ToString(CultureInfo.InvariantCulture));
+        }
+        else
+        {
+            item.ProviderIds.Remove(LiveTvArchive.CatchupDaysKey);
+        }
+
+        return true;
     }
 
     private (LiveTvProgram Item, bool IsNew, bool IsUpdated) GetProgram(
@@ -751,9 +781,12 @@ public class GuideManager : IGuideManager
 
     internal async Task PreCacheImages(IReadOnlyList<BaseItem> programs, DateTime maxCacheDate)
     {
+        // Finished programmes are there for the archive; their images are loaded when they are looked at
+        var now = DateTime.UtcNow;
+
         await Parallel.ForEachAsync(
             programs
-                .Where(p => p.EndDate.HasValue && p.EndDate.Value < maxCacheDate)
+                .Where(p => p.EndDate.HasValue && p.EndDate.Value < maxCacheDate && p.EndDate.Value >= now)
                 .Where(p => p.ImageInfos.Any(img => !img.IsLocalFile))
                 .DistinctBy(p => p.Id),
             _cacheParallelOptions,

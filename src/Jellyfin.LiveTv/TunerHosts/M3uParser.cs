@@ -23,6 +23,7 @@ namespace Jellyfin.LiveTv.TunerHosts
     public partial class M3uParser
     {
         private const string ExtInfPrefix = "#EXTINF:";
+        private const int MaxCatchupDays = 30;
 
         private readonly ILogger _logger;
         private readonly IHttpClientFactory _httpClientFactory;
@@ -36,7 +37,7 @@ namespace Jellyfin.LiveTv.TunerHosts
         [GeneratedRegex(@"([a-z0-9\-_]+)=\""([^""]+)\""", RegexOptions.IgnoreCase, "en-US")]
         private static partial Regex KeyValueRegex();
 
-        public async Task<List<ChannelInfo>> Parse(TunerHostInfo info, string channelIdPrefix, CancellationToken cancellationToken)
+        internal async Task<M3uParseResult> Parse(TunerHostInfo info, string channelIdPrefix, CancellationToken cancellationToken)
         {
             // Read the file and display it line by line.
             using (var reader = new StreamReader(await GetListingsStream(info, cancellationToken).ConfigureAwait(false)))
@@ -69,9 +70,11 @@ namespace Jellyfin.LiveTv.TunerHosts
             return await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        private async Task<List<ChannelInfo>> GetChannelsAsync(TextReader reader, string channelIdPrefix, string tunerHostId)
+        private async Task<M3uParseResult> GetChannelsAsync(TextReader reader, string channelIdPrefix, string tunerHostId)
         {
             var channels = new List<ChannelInfo>();
+            var catchupDays = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var headerAttributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string extInf = string.Empty;
 
             await foreach (var line in reader.ReadAllLinesAsync().ConfigureAwait(false))
@@ -84,6 +87,7 @@ namespace Jellyfin.LiveTv.TunerHosts
 
                 if (trimmedLine.StartsWith("#EXTM3U", StringComparison.OrdinalIgnoreCase))
                 {
+                    headerAttributes = ParseExtInf(trimmedLine, out _);
                     continue;
                 }
 
@@ -105,12 +109,42 @@ namespace Jellyfin.LiveTv.TunerHosts
 
                     channel.Path = trimmedLine;
                     channels.Add(channel);
+                    catchupDays[channel.Id] = GetCatchupDays(ParseExtInf(extInf, out _), headerAttributes);
                     _logger.LogInformation("Parsed channel: {ChannelName}", channel.Name);
                     extInf = string.Empty;
                 }
             }
 
-            return channels;
+            return new M3uParseResult(channels, catchupDays);
+        }
+
+        /// <summary>
+        /// Gets how many days back the provider's archive of a channel goes. Only the "shift" type is supported.
+        /// </summary>
+        private static int GetCatchupDays(Dictionary<string, string> channel, Dictionary<string, string> header)
+        {
+            var type = GetFirst(channel, "catchup", "catchup-type") ?? GetFirst(header, "catchup", "catchup-type");
+            if (!string.Equals(type, "shift", StringComparison.OrdinalIgnoreCase))
+            {
+                return 0;
+            }
+
+            var value = GetFirst(channel, "catchup-days", "tvg-rec", "timeshift") ?? GetFirst(header, "catchup-days", "tvg-rec", "timeshift");
+
+            return int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var days) ? Math.Min(days, MaxCatchupDays) : 0;
+        }
+
+        private static string GetFirst(Dictionary<string, string> attributes, params ReadOnlySpan<string> keys)
+        {
+            foreach (var key in keys)
+            {
+                if (attributes.TryGetValue(key, out var value))
+                {
+                    return value;
+                }
+            }
+
+            return null;
         }
 
         private ChannelInfo GetChannelInfo(string extInf, string tunerHostId, string mediaUrl)

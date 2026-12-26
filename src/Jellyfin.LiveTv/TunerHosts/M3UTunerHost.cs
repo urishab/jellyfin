@@ -3,6 +3,7 @@
 #pragma warning disable CS1591
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -38,6 +39,7 @@ namespace Jellyfin.LiveTv.TunerHosts
         private readonly INetworkManager _networkManager;
         private readonly IMediaSourceManager _mediaSourceManager;
         private readonly IStreamHelper _streamHelper;
+        private readonly ConcurrentDictionary<string, int> _catchupDays = new(StringComparer.OrdinalIgnoreCase);
 
         public M3UTunerHost(
             IServerConfigurationManager config,
@@ -70,10 +72,25 @@ namespace Jellyfin.LiveTv.TunerHosts
         {
             var channelIdPrefix = GetFullChannelIdPrefix(tuner);
 
-            return await new M3uParser(Logger, _httpClientFactory)
+            var result = await new M3uParser(Logger, _httpClientFactory)
                 .Parse(tuner, channelIdPrefix, cancellationToken)
                 .ConfigureAwait(false);
+
+            foreach (var (channelId, days) in result.CatchupDays)
+            {
+                _catchupDays[channelId] = days;
+            }
+
+            return result.Channels;
         }
+
+        /// <summary>
+        /// Gets how many days back the archive of a channel goes.
+        /// </summary>
+        /// <param name="channelId">The channel id.</param>
+        /// <returns>The number of days, or <c>null</c> if the channel has not been read from a playlist yet.</returns>
+        internal int? GetCatchupDays(string channelId)
+            => _catchupDays.TryGetValue(channelId, out var days) ? days : null;
 
         protected override async Task<ILiveStream> GetChannelStream(TunerHostInfo tunerHost, ChannelInfo channel, string streamId, IList<ILiveStream> currentLiveStreams, CancellationToken cancellationToken)
         {
