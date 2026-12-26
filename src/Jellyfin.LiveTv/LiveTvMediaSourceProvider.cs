@@ -9,6 +9,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.LiveTv.IO;
+using Jellyfin.LiveTv.TunerHosts;
 using MediaBrowser.Common.Extensions;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Entities;
@@ -33,6 +34,7 @@ namespace Jellyfin.LiveTv
         private readonly IMediaSourceManager _mediaSourceManager;
         private readonly ILibraryManager _libraryManager;
         private readonly ILiveTvService[] _services;
+        private readonly ITunerHostManager _tunerHostManager;
 
         public LiveTvMediaSourceProvider(
             ILogger<LiveTvMediaSourceProvider> logger,
@@ -40,7 +42,8 @@ namespace Jellyfin.LiveTv
             IRecordingsManager recordingsManager,
             IMediaSourceManager mediaSourceManager,
             ILibraryManager libraryManager,
-            IEnumerable<ILiveTvService> services)
+            IEnumerable<ILiveTvService> services,
+            ITunerHostManager tunerHostManager)
         {
             _logger = logger;
             _appHost = appHost;
@@ -48,10 +51,16 @@ namespace Jellyfin.LiveTv
             _mediaSourceManager = mediaSourceManager;
             _libraryManager = libraryManager;
             _services = services.ToArray();
+            _tunerHostManager = tunerHostManager;
         }
 
         public Task<IEnumerable<MediaSourceInfo>> GetMediaSources(BaseItem item, CancellationToken cancellationToken)
         {
+            if (item is LiveTvProgram program)
+            {
+                return Task.FromResult(GetArchiveMediaSources(program));
+            }
+
             if (item.SourceType == SourceType.LiveTV)
             {
                 var activeRecordingInfo = _recordingsManager.GetActiveRecordingInfo(item.Path);
@@ -131,12 +140,96 @@ namespace Jellyfin.LiveTv
         public async Task<ILiveStream> OpenMediaSource(string openToken, List<ILiveStream> currentLiveStreams, CancellationToken cancellationToken)
         {
             var keys = openToken.Split(StreamIdDelimiter, 3);
+            if (string.Equals(keys[0], nameof(LiveTvProgram), StringComparison.Ordinal))
+            {
+                return await OpenArchiveStream(keys[1], currentLiveStreams, cancellationToken).ConfigureAwait(false);
+            }
+
             var mediaSourceId = keys.Length >= 3 ? keys[2] : null;
 
             var info = await GetChannelStream(keys[1], mediaSourceId, currentLiveStreams, cancellationToken).ConfigureAwait(false);
             var liveStream = info.Item2;
 
             return liveStream;
+        }
+
+        private IEnumerable<MediaSourceInfo> GetArchiveMediaSources(LiveTvProgram program)
+        {
+            var channel = _libraryManager.GetItemById(program.ChannelId) as LiveTvChannel;
+            var now = DateTime.UtcNow;
+            if (!LiveTvArchive.IsPlayable(program, channel, now))
+            {
+                return [];
+            }
+
+            var id = program.Id.ToString("N", CultureInfo.InvariantCulture);
+            var (start, end) = LiveTvArchive.GetPeriod(program.StartDate, program.EndDate.Value, now);
+
+            return
+            [
+                new MediaSourceInfo
+                {
+                    Id = id,
+                    Name = program.Name,
+                    Type = MediaSourceType.Default,
+                    Protocol = MediaProtocol.Http,
+
+                    // The real path is only known once the stream is open
+                    Path = _appHost.GetApiUrlForLocalAccess(),
+                    RunTimeTicks = (end - start).Ticks,
+                    IsInfiniteStream = false,
+                    IsRemote = true,
+                    BufferMs = 1500,
+                    SupportsDirectPlay = false,
+                    RequiresOpening = true,
+                    RequiresClosing = true,
+                    OpenToken = string.Join(StreamIdDelimiter, nameof(LiveTvProgram), id),
+                    MediaStreams =
+                    [
+                        new MediaStream
+                        {
+                            Type = MediaStreamType.Video,
+                            Index = -1,
+                            IsInterlaced = true
+                        },
+                        new MediaStream
+                        {
+                            Type = MediaStreamType.Audio,
+                            Index = -1
+                        }
+                    ]
+                }
+            ];
+        }
+
+        private async Task<ILiveStream> OpenArchiveStream(string programId, List<ILiveStream> currentLiveStreams, CancellationToken cancellationToken)
+        {
+            var now = DateTime.UtcNow;
+            if (_libraryManager.GetItemById(Guid.Parse(programId)) is not LiveTvProgram program
+                || _libraryManager.GetItemById(program.ChannelId) is not LiveTvChannel channel
+                || !LiveTvArchive.IsPlayable(program, channel, now))
+            {
+                throw new ResourceNotFoundException("The programme is not available in the archive.");
+            }
+
+            var (start, end) = LiveTvArchive.GetPeriod(program.StartDate, program.EndDate.Value, now);
+            _logger.LogInformation("Opening {Program} of {Channel} from the archive: {Start:O} to {End:O}", program.Name, channel.Name, start, end);
+
+            foreach (var host in _tunerHostManager.TunerHosts.OfType<M3UTunerHost>())
+            {
+                var liveStream = await host.GetArchiveStream(channel.ExternalId, programId, start, end, currentLiveStreams, cancellationToken).ConfigureAwait(false);
+                if (liveStream is null)
+                {
+                    continue;
+                }
+
+                // Unlike a channel, an archive stream is never shared, so every viewer needs an id of their own
+                liveStream.MediaSource.LiveStreamId = "archive_" + liveStream.UniqueId;
+
+                return liveStream;
+            }
+
+            throw new ResourceNotFoundException("Tuner not found.");
         }
 
         private static void Normalize(MediaSourceInfo mediaSource, ILiveTvService service, bool isVideo)

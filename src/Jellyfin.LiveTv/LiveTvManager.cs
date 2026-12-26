@@ -545,6 +545,7 @@ namespace Jellyfin.LiveTv
             var programTuples = new List<(BaseItemDto Dto, string ExternalId, string ExternalSeriesId)>();
             var hasChannelImage = fields.Contains(ItemFields.ChannelImage);
             var hasChannelInfo = fields.Contains(ItemFields.ChannelInfo);
+            var now = DateTime.UtcNow;
 
             foreach (var (item, dto) in programs)
             {
@@ -561,10 +562,17 @@ namespace Jellyfin.LiveTv
                 dto.IsKids |= program.IsKids;
                 dto.IsPremiere |= program.IsPremiere;
 
+                var channel = _libraryManager.GetItemById(program.ChannelId);
+
+                // This is how clients know that a finished programme can be played
+                if (channel is LiveTvChannel archiveChannel && LiveTvArchive.IsPlayable(program, archiveChannel, now))
+                {
+                    dto.MediaSourceCount = 1;
+                    dto.MediaType = archiveChannel.MediaType;
+                }
+
                 if (hasChannelInfo || hasChannelImage)
                 {
-                    var channel = _libraryManager.GetItemById(program.ChannelId);
-
                     if (channel is LiveTvChannel liveChannel)
                     {
                         dto.ChannelName = liveChannel.Name;

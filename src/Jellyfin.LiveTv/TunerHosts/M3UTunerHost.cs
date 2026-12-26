@@ -92,20 +92,66 @@ namespace Jellyfin.LiveTv.TunerHosts
         internal int? GetCatchupDays(string channelId)
             => _catchupDays.TryGetValue(channelId, out var days) ? days : null;
 
+        /// <summary>
+        /// Opens a finished part of a channel from the provider's archive.
+        /// </summary>
+        /// <param name="channelId">The channel id.</param>
+        /// <param name="sourceId">The id of the media source.</param>
+        /// <param name="startUtc">The start of the period.</param>
+        /// <param name="endUtc">The end of the period.</param>
+        /// <param name="currentLiveStreams">The open live streams.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The stream, or <c>null</c> if no tuner has the channel.</returns>
+        internal async Task<ILiveStream> GetArchiveStream(string channelId, string sourceId, DateTime startUtc, DateTime endUtc, IList<ILiveStream> currentLiveStreams, CancellationToken cancellationToken)
+        {
+            foreach (var host in GetTunerHosts())
+            {
+                var channels = await GetChannels(host, true, cancellationToken).ConfigureAwait(false);
+                var channel = channels.FirstOrDefault(i => string.Equals(i.Id, channelId, StringComparison.OrdinalIgnoreCase));
+                if (channel is null)
+                {
+                    continue;
+                }
+
+                EnsureTunerAvailable(host, currentLiveStreams);
+
+                var mediaSource = CreateMediaSourceInfo(host, channel);
+                mediaSource.RequiredHttpHeaders.TryGetValue(HeaderNames.UserAgent, out var userAgent);
+
+                mediaSource.Path = await new ArchiveUrlResolver(_httpClientFactory.CreateClient(NamedClient.Default), Logger)
+                    .Resolve(channel.Path, userAgent, startUtc, endUtc - startUtc, cancellationToken)
+                    .ConfigureAwait(false);
+                mediaSource.Id = sourceId;
+                mediaSource.RunTimeTicks = (endUtc - startUtc).Ticks;
+                mediaSource.IsInfiniteStream = false;
+                mediaSource.SupportsDirectPlay = false;
+                mediaSource.RequiresLooping = false;
+                mediaSource.ReadAtNativeFramerate = false;
+
+                var liveStream = new LiveStream(mediaSource, host, FileSystem, Logger, Config, _streamHelper)
+                {
+                    EnableStreamSharing = false
+                };
+                await liveStream.Open(cancellationToken).ConfigureAwait(false);
+
+                return liveStream;
+            }
+
+            return null;
+        }
+
+        private static void EnsureTunerAvailable(TunerHostInfo tunerHost, IList<ILiveStream> currentLiveStreams)
+        {
+            if (tunerHost.TunerCount > 0
+                && currentLiveStreams.Count(i => string.Equals(i.TunerHostId, tunerHost.Id, StringComparison.OrdinalIgnoreCase)) >= tunerHost.TunerCount)
+            {
+                throw new LiveTvConflictException("M3U simultaneous stream limit has been reached.");
+            }
+        }
+
         protected override async Task<ILiveStream> GetChannelStream(TunerHostInfo tunerHost, ChannelInfo channel, string streamId, IList<ILiveStream> currentLiveStreams, CancellationToken cancellationToken)
         {
-            var tunerCount = tunerHost.TunerCount;
-
-            if (tunerCount > 0)
-            {
-                var tunerHostId = tunerHost.Id;
-                var liveStreams = currentLiveStreams.Where(i => string.Equals(i.TunerHostId, tunerHostId, StringComparison.OrdinalIgnoreCase));
-
-                if (liveStreams.Count() >= tunerCount)
-                {
-                    throw new LiveTvConflictException("M3U simultaneous stream limit has been reached.");
-                }
-            }
+            EnsureTunerAvailable(tunerHost, currentLiveStreams);
 
             var sources = await GetChannelStreamMediaSources(tunerHost, channel, cancellationToken).ConfigureAwait(false);
 

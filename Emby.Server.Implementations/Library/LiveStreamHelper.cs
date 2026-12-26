@@ -123,7 +123,7 @@ namespace Emby.Server.Implementations.Library
             mediaSource.Container = mediaInfo.Container;
             mediaSource.Formats = mediaInfo.Formats;
             mediaSource.MediaStreams = mediaStreams;
-            mediaSource.RunTimeTicks = mediaInfo.RunTimeTicks;
+            mediaSource.RunTimeTicks = mediaInfo.RunTimeTicks ?? originalRuntime;
             mediaSource.Size = mediaInfo.Size;
             mediaSource.Timestamp = mediaInfo.Timestamp;
             mediaSource.Video3DFormat = mediaInfo.Video3DFormat;

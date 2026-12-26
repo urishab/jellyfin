@@ -175,14 +175,15 @@ namespace Emby.Server.Implementations.Library
 
         public async Task<IReadOnlyList<MediaSourceInfo>> GetPlaybackMediaSources(BaseItem item, User user, bool allowMediaProbe, bool ignoreSymlinks, CancellationToken cancellationToken)
         {
-            var mediaSources = GetStaticMediaSources(item, user);
+            // A programme has no sources of its own. The live TV provider adds one if it can be played from the archive.
+            var mediaSources = item is LiveTvProgram ? [] : GetStaticMediaSources(item, user);
             if (!ignoreSymlinks)
             {
                 ResolveSymlinkPaths(mediaSources);
             }
 
             // If file is strm or main media stream is missing, force a metadata refresh with remote probing
-            if (allowMediaProbe && mediaSources[0].Type != MediaSourceType.Placeholder
+            if (allowMediaProbe && mediaSources.Count > 0 && mediaSources[0].Type != MediaSourceType.Placeholder
                 && (item.Path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase)
                     || (item.MediaType == MediaType.Video && mediaSources[0].MediaStreams.All(i => i.Type != MediaStreamType.Video))
                     || (item.MediaType == MediaType.Audio && mediaSources[0].MediaStreams.All(i => i.Type != MediaStreamType.Audio))))
